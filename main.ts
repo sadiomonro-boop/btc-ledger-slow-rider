@@ -60,6 +60,7 @@ interface AssetState {
 interface Pending {
   kind: "buy" | "sell";
   spend: number; // buy: pBTC committed; sell: qty in 1e-12 units
+  fillT: number; // t of the step this order must fill on (decision t + 900000)
 }
 
 function makeAssetState(): AssetState {
@@ -81,6 +82,8 @@ let pendingSpend = 0;
 
 let stepIdx = -1;
 let lastT = -1;
+let firstT = -1; // t of the first line; stepIdx is derived from t, not counted
+let currentT = -1; // t of the line currently being processed
 let peakEquity = START_BTC;
 let cooldownUntil = -1;
 let prevDd = 0;
@@ -111,22 +114,26 @@ function momentum(a: Asset, bars: number): number {
 }
 
 // Realised volatility: std dev of simple 1-bar returns over volBars.
+// Two-pass variance (mean first, then mean squared deviation): the
+// one-pass form sumSq/count - mean^2 catastrophically cancels to exactly
+// 0.0 when 1-bar returns are near-constant, and bestAsset() then skips
+// the asset. Floored so a near-constant asset is never skipped.
 function volatility(a: Asset): number {
   const c = st[a].closes;
   const n = P.volBars;
   if (c.length <= n) return Infinity;
+  const rets: number[] = [];
   let sum = 0;
-  let sumSq = 0;
-  let count = 0;
   for (let i = c.length - n; i < c.length; i++) {
     const r = c[i] / c[i - 1] - 1;
+    rets.push(r);
     sum += r;
-    sumSq += r * r;
-    count += 1;
   }
-  const mean = sum / count;
-  const variance = sumSq / count - mean * mean;
-  return Math.sqrt(Math.max(variance, 0));
+  const mean = sum / rets.length;
+  let sq = 0;
+  for (const r of rets) sq += (r - mean) * (r - mean);
+  const variance = sq / rets.length;
+  return Math.max(Math.sqrt(Math.max(variance, 0)), 1e-6);
 }
 
 function longRising(a: Asset, bars: number): boolean {
@@ -182,7 +189,10 @@ function buy(asset: Asset, e: number): string {
     return JSON.stringify({ action: "hold" });
   }
   st[asset].peakClose = latestClose[asset];
-  pending[asset] = { kind: "buy", spend };
+  // The fill must land on this asset's next line (one 15-min step later).
+  // If that line never arrives, the harness rejects the order and the
+  // fill is discarded in applyFill() instead of executing late.
+  pending[asset] = { kind: "buy", spend, fillT: currentT + 900000 };
   pendingSpend += spend;
   reservedAsset = asset;
   return JSON.stringify({ action: "buy", pct: P.buyPct });
@@ -190,7 +200,7 @@ function buy(asset: Asset, e: number): string {
 
 function exitSell(asset: Asset, cooldownSteps: number = P.exitCooldown): string {
   cooldownUntil = Math.max(cooldownUntil, stepIdx + cooldownSteps);
-  pending[asset] = { kind: "sell", spend: pos[asset] };
+  pending[asset] = { kind: "sell", spend: pos[asset], fillT: currentT + 900000 };
   return JSON.stringify({ action: "sell", pct: 100 });
 }
 
@@ -228,6 +238,27 @@ function decide(asset: Asset, close: number): string {
   // have no buy already waiting to fill (fills land next step).
   if (holding !== null || reservedAsset !== null) return JSON.stringify({ action: "hold" });
   if (!canBuy) return JSON.stringify({ action: "hold" });
+  // Min-bar insurance: if nothing has ever entered by step 240, a
+  // 0-trade outcome is strictly worse than any filled trade, so relax
+  // entry to the highest-momentum asset with a positive 48-bar return
+  // trading above its slow EMA (no EMA-rising requirement, no
+  // risk-adjusted ranking). Still 70%, still one position. This never
+  // fires on the practice window (entry at step 55) or the mirrored
+  // down-window (entry at step 48).
+  if (entriesMade === 0 && stepIdx >= 240) {
+    let fb: Asset | null = null;
+    let fbM = 0;
+    for (const a of ASSETS) {
+      const m = momentum(a, P.momSlow);
+      const c = st[a].closes;
+      if (m > fbM && c.length > 0 && c[c.length - 1] > st[a].emaLong) {
+        fbM = m;
+        fb = a;
+      }
+    }
+    if (fb === asset) return buy(asset, e);
+    return JSON.stringify({ action: "hold" });
+  }
   if (!trendOK(asset)) return JSON.stringify({ action: "hold" });
   if (bestAsset() !== asset) return JSON.stringify({ action: "hold" });
   // Re-entries (after any exit) need a fresh breakout, not just a trend
@@ -238,9 +269,21 @@ function decide(asset: Asset, close: number): string {
   return buy(asset, e);
 }
 
-function applyFill(asset: Asset, open: number): void {
+function applyFill(asset: Asset, open: number, t: number): void {
   const p = pending[asset];
   if (p === null) return;
+  // The order only fills on this asset's line at the fill step. If that
+  // line never arrived (no candle at the fill step), the harness rejected
+  // the order — discard it here instead of executing a phantom fill at a
+  // later line's open. The ledger is untouched: no balance, position, or
+  // entriesMade change.
+  if (t > p.fillT) {
+    pending[asset] = null;
+    if (p.kind === "buy") pendingSpend -= p.spend;
+    if (reservedAsset === asset) reservedAsset = null;
+    return;
+  }
+  if (t < p.fillT) return; // not the fill step yet; keep waiting
   pending[asset] = null;
   if (p.kind === "buy") {
     const spend = p.spend;
@@ -254,6 +297,12 @@ function applyFill(asset: Asset, open: number): void {
       st[asset].peakClose = open;
       if (holding === null) holding = asset;
       entriesMade += 1;
+      // Re-arm the drawdown guard for the new ride: a realised loss
+      // from a previous ride leaves dd above the guard forever while
+      // flat, so without this reset a re-entered ride would have no
+      // guard at all. The edge-trigger is otherwise unchanged.
+      prevDd = 0;
+      peakEquity = totalHoldings();
     }
     if (reservedAsset === asset) reservedAsset = null;
   } else {
@@ -286,12 +335,22 @@ function onLine(line: string): string {
     return JSON.stringify({ action: "hold" });
   }
   if (t !== lastT) {
-    stepIdx += 1;
+    // Derive the step index from t (absolute 15-min steps since the
+    // first line) instead of counting t changes: a step where BTC is
+    // missing sends no lines at all, and counting would let warmup,
+    // lastBuyStep and cooldowns drift by a step.
+    if (t >= 0) {
+      if (firstT < 0) firstT = t;
+      stepIdx = Math.round((t - firstT) / 900000);
+    } else {
+      stepIdx += 1;
+    }
     lastT = t;
   }
+  currentT = t;
 
   // This line's open is the fill price for any order decided last step.
-  applyFill(asset, open);
+  applyFill(asset, open, t);
 
   latestClose[asset] = close;
   const s = st[asset];

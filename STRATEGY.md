@@ -123,5 +123,7 @@ to stderr.
 - **Higher entry-momentum threshold (48-bar return > 1%):** entered
   later on a noisier asset, score 0.935. Enter as soon as the slow
   trend confirms.
-- **Bigger size (85%):** full-window score 1.0529 but drawdown 1.56%,
-  over the 1.5% screening cap. 70% is the balance point.
+- **Bigger size (85%):** full-window score 1.0529 but drawdown 1.56% —
+  rejected as a risk choice (a small score gain for a higher drawdown),
+  not because of any competition rule; RULES.txt sets no drawdown cap.
+  70% is the balance point.
